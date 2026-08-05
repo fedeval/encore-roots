@@ -1,0 +1,536 @@
+#!/usr/bin/env python3
+"""Inspect and safely prune Encore's persisted app-root registrations on macOS."""
+
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import json
+import os
+import resource
+import shlex
+import shutil
+import signal
+import sqlite3
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+
+APP_DB = Path.home() / "Library/Application Support/encore/encore.db"
+BACKUP_DIR = Path.home() / "Library/Caches/encore-roots/backups"
+DAEMON_STOP_TIMEOUT_SECONDS = 10
+DEFAULT_RESTART_WAIT_SECONDS = 30
+
+
+class EncoreRootsError(RuntimeError):
+    pass
+
+
+def fail(message: str) -> "NoReturn":
+    raise EncoreRootsError(message)
+
+
+def normalize(path: Path | str) -> str:
+    return os.path.normcase(os.path.abspath(os.path.expanduser(str(path))))
+
+
+def connect_db() -> sqlite3.Connection:
+    if not APP_DB.is_file():
+        fail(f"Encore registry not found: {APP_DB}")
+    connection = sqlite3.connect(APP_DB, timeout=10)
+    connection.row_factory = sqlite3.Row
+    connection.execute("PRAGMA busy_timeout = 10000")
+    table = connection.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'app'"
+    ).fetchone()
+    if table is None:
+        connection.close()
+        fail(f"Encore registry has no app table: {APP_DB}")
+    return connection
+
+
+def load_rows(connection: sqlite3.Connection | None = None) -> list[dict[str, Any]]:
+    owned = connection is None
+    db = connection or connect_db()
+    try:
+        rows = db.execute(
+            "SELECT root, local_id, platform_id, updated_at FROM app ORDER BY updated_at DESC"
+        ).fetchall()
+        return [dict(row) for row in rows]
+    finally:
+        if owned:
+            db.close()
+
+
+def enrich_row(row: dict[str, Any]) -> dict[str, Any]:
+    root = Path(row["root"])
+    return {
+        **row,
+        "exists": root.is_dir(),
+        "has_encore_app": (root / "encore.app").is_file(),
+    }
+
+
+def path_candidates(raw_path: str | Path) -> list[str]:
+    path = Path(os.path.expanduser(str(raw_path)))
+    if not path.is_absolute():
+        path = Path.cwd() / path
+    candidates: list[Path] = []
+    if path.name == "encore.app":
+        candidates.append(path.parent)
+    else:
+        candidates.extend((path, path / "platform"))
+    for parent in (path, *path.parents):
+        if (parent / "encore.app").is_file():
+            candidates.append(parent)
+    result: list[str] = []
+    for candidate in candidates:
+        value = normalize(candidate)
+        if value not in result:
+            result.append(value)
+    return result
+
+
+def resolve_registered_root(raw_path: str | Path, rows: list[dict[str, Any]]) -> str:
+    by_normalized = {normalize(row["root"]): row["root"] for row in rows}
+    for candidate in path_candidates(raw_path):
+        if candidate in by_normalized:
+            return by_normalized[candidate]
+    supplied = normalize(raw_path)
+    containing = [
+        row["root"]
+        for row in rows
+        if supplied == normalize(row["root"])
+        or supplied.startswith(normalize(row["root"]) + os.sep)
+    ]
+    if containing:
+        return max(containing, key=len)
+    fail(f"No registered Encore app root matches: {raw_path}")
+
+
+def process_rows() -> list[dict[str, Any]]:
+    try:
+        result = subprocess.run(
+            ["ps", "-axo", "pid=,ppid=,command="],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+    except (OSError, subprocess.CalledProcessError) as error:
+        fail(f"Cannot inspect running processes safely: {error}")
+    processes: list[dict[str, Any]] = []
+    for line in result.stdout.splitlines():
+        fields = line.strip().split(None, 2)
+        if len(fields) != 3:
+            continue
+        try:
+            argv = shlex.split(fields[2])
+        except ValueError:
+            argv = fields[2].split()
+        processes.append(
+            {
+                "pid": int(fields[0]),
+                "ppid": int(fields[1]),
+                "command": fields[2],
+                "argv": argv,
+            }
+        )
+    return processes
+
+
+def is_encore_binary(value: str) -> bool:
+    return Path(value).name == "encore"
+
+
+def daemon_processes(processes: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return [
+        process
+        for process in processes
+        if len(process["argv"]) >= 3
+        and is_encore_binary(process["argv"][0])
+        and process["argv"][1] == "daemon"
+        and "-f" in process["argv"][2:]
+    ]
+
+
+def active_encore_clients(processes: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    clients: list[dict[str, Any]] = []
+    for process in processes:
+        argv = process["argv"]
+        if len(argv) < 2 or not is_encore_binary(argv[0]):
+            continue
+        if argv[1] == "daemon":
+            continue
+        clients.append(process)
+    return clients
+
+
+def exact_daemon() -> dict[str, Any] | None:
+    daemons = daemon_processes(process_rows())
+    if len(daemons) > 1:
+        details = "\n".join(
+            f"  PID {daemon['pid']}: {daemon['command']}" for daemon in daemons
+        )
+        fail(f"Multiple Encore daemons found; refusing to choose one:\n{details}")
+    return daemons[0] if daemons else None
+
+
+def backup_database(label: str) -> Path:
+    BACKUP_DIR.mkdir(parents=True, exist_ok=True)
+    timestamp = dt.datetime.now().astimezone().strftime("%Y%m%d-%H%M%S-%f")
+    destination = BACKUP_DIR / f"encore-{timestamp}-{label}.db"
+    source = connect_db()
+    target = sqlite3.connect(destination)
+    try:
+        source.backup(target)
+    finally:
+        target.close()
+        source.close()
+    return destination
+
+
+def delete_roots(roots: list[str], label: str) -> tuple[Path | None, int]:
+    if not roots:
+        return None, 0
+    backup = backup_database(label)
+    db = connect_db()
+    try:
+        with db:
+            deleted = 0
+            for root in roots:
+                cursor = db.execute("DELETE FROM app WHERE root = ?", (root,))
+                deleted += cursor.rowcount
+    finally:
+        db.close()
+    return backup, deleted
+
+
+def stop_daemon(daemon: dict[str, Any] | None) -> None:
+    if daemon is None:
+        return
+    pid = daemon["pid"]
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except ProcessLookupError:
+        return
+    deadline = time.monotonic() + DAEMON_STOP_TIMEOUT_SECONDS
+    while time.monotonic() < deadline:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return
+        time.sleep(0.2)
+    fail(
+        f"Encore daemon PID {pid} did not stop after "
+        f"{DAEMON_STOP_TIMEOUT_SECONDS}s; no stronger signal was sent"
+    )
+
+
+def encore_binary() -> str:
+    value = shutil.which("encore")
+    if value is None:
+        fail("encore is not on PATH")
+    return value
+
+
+def restart_daemon(wait_seconds: int) -> dict[str, Any]:
+    try:
+        result = subprocess.run(
+            [encore_binary(), "daemon"],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+    except (OSError, subprocess.TimeoutExpired) as error:
+        fail(f"Could not start Encore daemon: {error}")
+    if result.returncode != 0:
+        output = "\n".join(part for part in (result.stdout.strip(), result.stderr.strip()) if part)
+        fail(f"`encore daemon` failed with exit {result.returncode}:\n{output}")
+    if wait_seconds:
+        print(f"Waiting {wait_seconds}s for Encore daemon startup...", file=sys.stderr)
+        time.sleep(wait_seconds)
+    daemon = exact_daemon()
+    if daemon is None:
+        fail("Encore daemon did not appear after restart")
+    return daemon
+
+
+def descriptor_snapshot(pid: int, roots: list[dict[str, Any]]) -> dict[str, Any]:
+    command = ["lsof", "-n", "-P", "-a", "-p", str(pid), "-Ffn"]
+    try:
+        result = subprocess.run(command, check=True, capture_output=True, text=True)
+    except (OSError, subprocess.CalledProcessError) as error:
+        fail(f"Could not inspect daemon descriptors with lsof: {error}")
+    total = 0
+    counts = {row["root"]: 0 for row in roots}
+    normalized_roots = sorted(
+        ((normalize(row["root"]), row["root"]) for row in roots),
+        key=lambda item: len(item[0]),
+        reverse=True,
+    )
+    for line in result.stdout.splitlines():
+        if line.startswith("f"):
+            total += 1
+            continue
+        if not line.startswith("n"):
+            continue
+        name = normalize(line[1:])
+        for normalized_root, original_root in normalized_roots:
+            if name == normalized_root or name.startswith(normalized_root + os.sep):
+                counts[original_root] += 1
+                break
+    return {"total": total, "by_root": counts}
+
+
+def descriptor_limit() -> int | None:
+    try:
+        result = subprocess.run(
+            ["sysctl", "-n", "kern.maxfilesperproc"],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        return int(result.stdout.strip())
+    except (OSError, ValueError, subprocess.CalledProcessError):
+        soft, _ = resource.getrlimit(resource.RLIMIT_NOFILE)
+        return int(soft) if soft != resource.RLIM_INFINITY else None
+
+
+def print_rows(rows: list[dict[str, Any]]) -> None:
+    if not rows:
+        print("No Encore app roots are registered.")
+        return
+    headings = ("ROOT", "STATUS", "UPDATED")
+    display = []
+    for row in rows:
+        status = "ok" if row["exists"] and row["has_encore_app"] else "missing"
+        display.append((row["root"], status, row["updated_at"]))
+    widths = [
+        max(len(headings[index]), *(len(str(row[index])) for row in display))
+        for index in range(3)
+    ]
+    print("  ".join(headings[index].ljust(widths[index]) for index in range(3)))
+    for row in display:
+        print("  ".join(str(row[index]).ljust(widths[index]) for index in range(3)))
+
+
+def list_command(args: argparse.Namespace) -> None:
+    rows = [enrich_row(row) for row in load_rows()]
+    if args.json:
+        print(json.dumps({"database": str(APP_DB), "roots": rows}, indent=2))
+        return
+    print_rows(rows)
+
+
+def doctor_command(args: argparse.Namespace) -> None:
+    rows = [enrich_row(row) for row in load_rows()]
+    daemon = exact_daemon()
+    snapshot = descriptor_snapshot(daemon["pid"], rows) if daemon else None
+    limit = descriptor_limit()
+    payload = {
+        "database": str(APP_DB),
+        "daemon": (
+            {
+                "pid": daemon["pid"],
+                "command": daemon["command"],
+                "descriptor_count": snapshot["total"] if snapshot else None,
+                "descriptor_limit": limit,
+            }
+            if daemon
+            else None
+        ),
+        "roots": [
+            {
+                **row,
+                "descriptor_count": (
+                    snapshot["by_root"].get(row["root"], 0) if snapshot else None
+                ),
+            }
+            for row in rows
+        ],
+    }
+    if args.json:
+        print(json.dumps(payload, indent=2))
+        return
+    print_rows(rows)
+    if daemon is None:
+        print("\nEncore daemon: not running")
+        return
+    print(
+        f"\nEncore daemon: PID {daemon['pid']}, "
+        f"{snapshot['total']} open descriptors"
+        + (f" / {limit} max per process" if limit is not None else "")
+    )
+    print("Descriptors under registered roots:")
+    for row in payload["roots"]:
+        print(f"  {row['descriptor_count']:>7}  {row['root']}")
+
+
+def forget_command(args: argparse.Namespace) -> None:
+    rows = load_rows()
+    try:
+        root = resolve_registered_root(args.path, rows)
+    except EncoreRootsError:
+        if args.json:
+            print(json.dumps({"removed": False, "path": normalize(args.path)}))
+        else:
+            print(f"No Encore registration matched {args.path}; nothing to do.")
+        return
+    backup, deleted = delete_roots([root], "forget")
+    payload = {
+        "removed": deleted == 1,
+        "root": root,
+        "backup": str(backup) if backup else None,
+        "daemon_restarted": False,
+    }
+    if args.json:
+        print(json.dumps(payload, indent=2))
+    else:
+        print(f"Forgot Encore app root: {root}")
+        print(f"Backup: {backup}")
+        print("Encore daemon was not restarted.")
+
+
+def focus_command(args: argparse.Namespace) -> None:
+    rows = load_rows()
+    primary = resolve_registered_root(Path.cwd(), rows)
+    keep = [primary]
+    for raw_path in args.keep:
+        root = resolve_registered_root(raw_path, rows)
+        if root not in keep:
+            keep.append(root)
+    remove = [row["root"] for row in rows if row["root"] not in keep]
+    payload = {"keep": keep, "remove": remove, "dry_run": args.dry_run}
+    if args.dry_run:
+        if args.json:
+            print(json.dumps(payload, indent=2))
+            return
+        print("Keep:")
+        for root in keep:
+            print(f"  {root}")
+        print("Remove:")
+        if remove:
+            for root in remove:
+                print(f"  {root}")
+        else:
+            print("  (none)")
+        return
+    if not remove:
+        payload.update({"changed": False, "message": "Already focused"})
+        if args.json:
+            print(json.dumps(payload, indent=2))
+        else:
+            print("Encore is already focused on the requested root(s); nothing to do.")
+        return
+    processes = process_rows()
+    clients = active_encore_clients(processes)
+    if clients:
+        details = "\n".join(
+            f"  PID {client['pid']}: {client['command']}" for client in clients
+        )
+        fail(
+            "Active Encore client process(es) found. Stop them before focus; "
+            f"no changes were made:\n{details}"
+        )
+    daemons = daemon_processes(processes)
+    if len(daemons) > 1:
+        details = "\n".join(
+            f"  PID {daemon['pid']}: {daemon['command']}" for daemon in daemons
+        )
+        fail(f"Multiple Encore daemons found; no changes were made:\n{details}")
+    daemon = daemons[0] if daemons else None
+    stop_daemon(daemon)
+    backup, deleted = delete_roots(remove, "focus")
+    restarted = restart_daemon(args.wait)
+    remaining = [row["root"] for row in load_rows()]
+    if set(remaining) != set(keep):
+        fail(
+            "Post-restart verification failed. Expected roots "
+            f"{keep}, found {remaining}. Backup: {backup}"
+        )
+    payload.update(
+        {
+            "changed": True,
+            "deleted": deleted,
+            "backup": str(backup),
+            "daemon_pid": restarted["pid"],
+            "wait_seconds": args.wait,
+        }
+    )
+    if args.json:
+        print(json.dumps(payload, indent=2))
+    else:
+        print(f"Focused Encore on {len(keep)} root(s); removed {deleted}.")
+        print(f"Backup: {backup}")
+        print(f"Encore daemon restarted as PID {restarted['pid']}.")
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="encore-roots",
+        description="Inspect and safely prune Encore's persisted app roots.",
+    )
+    subparsers = parser.add_subparsers(dest="command", required=True)
+
+    list_parser = subparsers.add_parser("list", help="list registered app roots")
+    list_parser.add_argument("--json", action="store_true")
+    list_parser.set_defaults(handler=list_command)
+
+    doctor_parser = subparsers.add_parser(
+        "doctor", help="show daemon descriptor usage by registered root"
+    )
+    doctor_parser.add_argument("--json", action="store_true")
+    doctor_parser.set_defaults(handler=doctor_command)
+
+    forget_parser = subparsers.add_parser(
+        "forget", help="remove one exact registration without restarting Encore"
+    )
+    forget_parser.add_argument("path", help="worktree, platform, or encore.app path")
+    forget_parser.add_argument("--json", action="store_true")
+    forget_parser.set_defaults(handler=forget_command)
+
+    focus_parser = subparsers.add_parser(
+        "focus", help="keep current app root plus explicit extras and prune the rest"
+    )
+    focus_parser.add_argument(
+        "--keep",
+        action="append",
+        default=[],
+        metavar="PATH",
+        help="additional worktree/app root to preserve; repeatable",
+    )
+    focus_parser.add_argument("--dry-run", action="store_true")
+    focus_parser.add_argument("--json", action="store_true")
+    focus_parser.add_argument(
+        "--wait",
+        type=int,
+        default=DEFAULT_RESTART_WAIT_SECONDS,
+        metavar="SECONDS",
+        help=f"post-restart wait (default: {DEFAULT_RESTART_WAIT_SECONDS})",
+    )
+    focus_parser.set_defaults(handler=focus_command)
+    return parser
+
+
+def main() -> int:
+    parser = build_parser()
+    args = parser.parse_args()
+    if getattr(args, "wait", 0) < 0:
+        parser.error("--wait must be zero or greater")
+    try:
+        args.handler(args)
+    except EncoreRootsError as error:
+        print(f"encore-roots: {error}", file=sys.stderr)
+        return 1
+    except sqlite3.Error as error:
+        print(f"encore-roots: SQLite error: {error}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

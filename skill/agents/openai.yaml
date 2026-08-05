@@ -1,0 +1,4 @@
+interface:
+  display_name: "Encore Roots"
+  short_description: "Safely inspect and prune Encore daemon app roots"
+  default_prompt: "Inspect Encore app registrations and safely prune stale or inactive worktree roots."

@@ -1,0 +1,136 @@
+#!/usr/bin/env bash
+# Installer for encore-roots. Idempotent; never overwrites unrelated files.
+#
+# Layout after install:
+#   ~/.local/share/encore-roots            canonical package (skill + CLI)
+#   ~/.local/bin/encore-roots              symlink -> canonical scripts/encore-roots
+#   ~/.codex/skills/encore-roots           symlink -> canonical
+#   ~/.claude/skills/encore-roots          symlink -> canonical
+#
+# Anything replaced during install is moved (never deleted) into
+#   ~/.local/share/encore-roots-backups/<timestamp>/
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+SKILL_SRC="$SCRIPT_DIR/skill"
+
+CANONICAL="$HOME/.local/share/encore-roots"
+BACKUP_ROOT="$HOME/.local/share/encore-roots-backups"
+BIN_LINK="$HOME/.local/bin/encore-roots"
+CODEX_LINK="$HOME/.codex/skills/encore-roots"
+CLAUDE_LINK="$HOME/.claude/skills/encore-roots"
+MARKER=".encore-roots-install"
+
+BACKUP_DIR="$BACKUP_ROOT/$(date +%Y%m%d-%H%M%S)"
+
+note() { printf 'install: %s\n' "$*"; }
+warn() { printf 'install: WARNING: %s\n' "$*" >&2; }
+fail() { printf 'install: ERROR: %s\n' "$*" >&2; exit 1; }
+
+[ -f "$SKILL_SRC/SKILL.md" ] || fail "missing $SKILL_SRC/SKILL.md; run from a full checkout"
+[ -f "$SKILL_SRC/scripts/encore-roots" ] || fail "missing $SKILL_SRC/scripts/encore-roots"
+command -v python3 >/dev/null 2>&1 || fail "python3 is required but not on PATH"
+
+# Move a path aside instead of deleting it. mv on a symlink moves the link
+# itself, preserving what it pointed to as a record.
+backup() {
+  local path="$1" dest name i=1
+  mkdir -p "$BACKUP_DIR"
+  name="$(basename "$path")"
+  dest="$BACKUP_DIR/$name"
+  while [ -e "$dest" ] || [ -L "$dest" ]; do
+    dest="$BACKUP_DIR/$name.$i"
+    i=$((i + 1))
+  done
+  mv "$path" "$dest"
+  note "backed up $path -> $dest"
+}
+
+# A directory is "ours" only if it is the encore-roots skill.
+is_encore_roots_skill_dir() {
+  [ -f "$1/SKILL.md" ] && grep -q '^name: encore-roots$' "$1/SKILL.md"
+}
+
+# A file is "ours" only if it is the encore-roots CLI.
+is_encore_roots_cli() {
+  [ -f "$1" ] && head -n 5 "$1" | grep -q "Encore's persisted app-root registrations"
+}
+
+# --- canonical package ------------------------------------------------------
+
+if [ -L "$CANONICAL" ]; then
+  fail "$CANONICAL is a symlink; refusing to touch it. Remove it manually and re-run."
+fi
+if [ -e "$CANONICAL" ]; then
+  if [ -f "$CANONICAL/$MARKER" ] || is_encore_roots_skill_dir "$CANONICAL"; then
+    backup "$CANONICAL"
+  else
+    fail "$CANONICAL exists but is not an encore-roots installation; refusing to replace it."
+  fi
+fi
+mkdir -p "$(dirname "$CANONICAL")"
+cp -R "$SKILL_SRC" "$CANONICAL"
+chmod +x "$CANONICAL/scripts/encore-roots"
+
+SOURCE_COMMIT="$(git -C "$SCRIPT_DIR" rev-parse HEAD 2>/dev/null || echo unknown)"
+{
+  printf 'installed-at: %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  printf 'source-commit: %s\n' "$SOURCE_COMMIT"
+} >"$CANONICAL/$MARKER"
+note "installed canonical package at $CANONICAL (source commit: $SOURCE_COMMIT)"
+
+# --- symlinks ---------------------------------------------------------------
+
+ensure_link() {
+  local link="$1" target="$2" current
+  if [ -L "$link" ]; then
+    current="$(readlink "$link")"
+    if [ "$current" = "$target" ]; then
+      note "$link already points to $target"
+      return
+    fi
+    case "$current" in
+      *encore-roots*) backup "$link" ;;
+      *) fail "$link points to $current, which is not an encore-roots location; refusing to replace it." ;;
+    esac
+  elif [ -d "$link" ]; then
+    if is_encore_roots_skill_dir "$link"; then
+      backup "$link"
+    else
+      fail "$link is an existing directory that is not the encore-roots skill; refusing to replace it."
+    fi
+  elif [ -e "$link" ]; then
+    if is_encore_roots_cli "$link"; then
+      backup "$link"
+    else
+      fail "$link exists and is not the encore-roots CLI; refusing to replace it."
+    fi
+  fi
+  mkdir -p "$(dirname "$link")"
+  ln -s "$target" "$link"
+  note "linked $link -> $target"
+}
+
+ensure_link "$BIN_LINK" "$CANONICAL/scripts/encore-roots"
+ensure_link "$CODEX_LINK" "$CANONICAL"
+ensure_link "$CLAUDE_LINK" "$CANONICAL"
+
+# --- PATH check -------------------------------------------------------------
+
+case ":$PATH:" in
+  *":$HOME/.local/bin:"*) ;;
+  *)
+    warn "$HOME/.local/bin is not on your PATH."
+    warn "Add this line to your shell profile (e.g. ~/.zshrc), then open a new shell:"
+    warn '  export PATH="$HOME/.local/bin:$PATH"'
+    ;;
+esac
+
+echo
+note "done. Verify with: encore-roots list"
+echo
+echo "Orca: set this as the repository's local Archive Script (Orca app settings):"
+echo
+echo '  encore-roots forget "$ORCA_WORKTREE_PATH"'
+echo
+echo 'Note: Orca CLI deletion skips hooks unless you pass --run-hooks.'

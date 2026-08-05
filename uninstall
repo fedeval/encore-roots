@@ -1,0 +1,65 @@
+#!/usr/bin/env bash
+# Uninstaller for encore-roots. Removes only files and symlinks this
+# installer demonstrably created; refuses to delete anything else.
+set -euo pipefail
+
+CANONICAL="$HOME/.local/share/encore-roots"
+BACKUP_ROOT="$HOME/.local/share/encore-roots-backups"
+BIN_LINK="$HOME/.local/bin/encore-roots"
+CODEX_LINK="$HOME/.codex/skills/encore-roots"
+CLAUDE_LINK="$HOME/.claude/skills/encore-roots"
+MARKER=".encore-roots-install"
+
+note() { printf 'uninstall: %s\n' "$*"; }
+skip() { printf 'uninstall: SKIPPED: %s\n' "$*" >&2; }
+
+# Remove a symlink only when it points at this installation.
+remove_link() {
+  local link="$1" current
+  if [ -L "$link" ]; then
+    current="$(readlink "$link")"
+    case "$current" in
+      "$CANONICAL" | "$CANONICAL"/*)
+        rm "$link"
+        note "removed $link"
+        ;;
+      *)
+        skip "$link points to $current, not this installation; left in place."
+        ;;
+    esac
+  elif [ -e "$link" ]; then
+    skip "$link is not a symlink; left in place."
+  else
+    note "$link not present"
+  fi
+}
+
+remove_link "$BIN_LINK"
+remove_link "$CODEX_LINK"
+remove_link "$CLAUDE_LINK"
+
+if [ -L "$CANONICAL" ]; then
+  skip "$CANONICAL is a symlink, not an installed package; left in place."
+elif [ -d "$CANONICAL" ]; then
+  if [ -f "$CANONICAL/$MARKER" ]; then
+    rm -rf "$CANONICAL"
+    note "removed $CANONICAL"
+  else
+    skip "$CANONICAL has no $MARKER marker, so it was not created by this installer; left in place."
+  fi
+elif [ -e "$CANONICAL" ]; then
+  skip "$CANONICAL is not a directory; left in place."
+else
+  note "$CANONICAL not present"
+fi
+
+echo
+if [ -d "$BACKUP_ROOT" ] && [ -n "$(ls -A "$BACKUP_ROOT" 2>/dev/null)" ]; then
+  note "pre-installation backups were kept under $BACKUP_ROOT"
+  note "to restore one, move the backed-up entry back to its original location, e.g.:"
+  note "  mv $BACKUP_ROOT/<timestamp>/encore-roots ~/.codex/skills/encore-roots"
+  note "backups are never deleted by this uninstaller."
+else
+  note "no pre-installation backups exist under $BACKUP_ROOT; there is nothing to restore."
+fi
+note "Encore's own registry and its database backups (~/Library/Caches/encore-roots/backups) are untouched."
